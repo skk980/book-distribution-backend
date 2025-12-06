@@ -25,6 +25,7 @@ router.post("/", async (req, res) => {
       book: it.book,
       quantityOut: it.quantityOut,
       quantityReturn: 0,
+      quantitySold: 0,
       amountReturned: 0,
       differenceReason: "",
       comment: it.comment || "",
@@ -108,18 +109,15 @@ router.get("/", async (req, res) => {
 //     ...
 //   ]
 // }
+// PATCH /api/trips/:id/returns
 router.patch("/:id/returns", async (req, res) => {
   const session = await mongoose.startSession();
   session.startTransaction();
 
   try {
     const { items } = req.body;
-    if (!Array.isArray(items) || items.length === 0) {
-      await session.abortTransaction();
-      session.endSession();
-      return res
-        .status(400)
-        .json({ message: "At least one updated item is required" });
+    if (!Array.isArray(items)) {
+      return res.status(400).json({ message: "items array is required" });
     }
 
     const trip = await Trip.findById(req.params.id).session(session);
@@ -130,42 +128,125 @@ router.patch("/:id/returns", async (req, res) => {
     }
 
     for (const incoming of items) {
-      // Find the matching trip item using bookId from frontend
-      const item = trip.items.find(
-        (i) => i.book.toString() === incoming.bookId
-      );
+      const {
+        bookId,
+        quantityOut,
+        quantityReturn,
+        quantitySold, // 👈 NEW
+        amountReturned,
+        differenceReason,
+      } = incoming;
 
+      if (!bookId) continue;
+
+      const item = trip.items.find((i) => i.book.toString() === bookId);
       if (!item) continue;
 
-      const oldReturn = item.quantityReturn || 0;
-      const newReturn =
-        typeof incoming.quantityReturn === "number"
-          ? incoming.quantityReturn
-          : oldReturn;
+      /* 1) quantityOut change -> adjust book stock */
+      if (typeof quantityOut === "number") {
+        const prevOut = item.quantityOut ?? 0;
+        const newOut = quantityOut;
+        const outDelta = newOut - prevOut; // +ve: more went out, -ve: some came back
 
-      const deltaReturn = newReturn - oldReturn; // 🔹 change in return
-
-      if (deltaReturn !== 0) {
-        // 1️⃣ Update Book stock (return => stock increases)
-        await Book.findByIdAndUpdate(
-          item.book,
-          { $inc: { currentStock: deltaReturn } },
-          { session }
-        );
+        if (outDelta !== 0) {
+          await Book.findByIdAndUpdate(
+            item.book,
+            { $inc: { currentStock: -outDelta } },
+            { session }
+          );
+          item.quantityOut = newOut;
+        }
       }
 
-      // 3️⃣ Update trip item fields
-      item.quantityReturn = newReturn;
-      if (typeof incoming.amountReturned === "number") {
-        item.amountReturned = incoming.amountReturned;
+      /* 2) quantityReturn change -> adjust book stock */
+      if (typeof quantityReturn === "number") {
+        const prevRet = item.quantityReturn ?? 0;
+        const newRet = quantityReturn;
+        const retDelta = newRet - prevRet; // +ve: more returned, -ve: some returns reverted
+
+        if (retDelta !== 0) {
+          await Book.findByIdAndUpdate(
+            item.book,
+            { $inc: { currentStock: retDelta } },
+            { session }
+          );
+          item.quantityReturn = newRet;
+        }
       }
-      if (typeof incoming.differenceReason === "string") {
-        item.differenceReason = incoming.differenceReason;
+
+      /* 3) quantitySold – save safely, but DOES NOT affect stock */
+      if (typeof quantitySold === "number") {
+        const safeQtyOut = item.quantityOut ?? 0;
+        const safeQtyRet = item.quantityReturn ?? 0;
+        const maxPossibleSold = Math.max(safeQtyOut - safeQtyRet, 0);
+
+        let safeSold = quantitySold;
+        if (Number.isNaN(safeSold)) safeSold = 0;
+        safeSold = Math.max(0, Math.min(safeSold, maxPossibleSold));
+
+        item.quantitySold = safeSold;
+      } else {
+        // if not sent, keep existing or derive from out/return
+        const safeQtyOut = item.quantityOut ?? 0;
+        const safeQtyRet = item.quantityReturn ?? 0;
+        const defaultSold = Math.max(safeQtyOut - safeQtyRet, 0);
+        if (typeof item.quantitySold !== "number") {
+          item.quantitySold = defaultSold;
+        }
+      }
+
+      /* 4) amount + reason */
+      if (typeof amountReturned === "number") {
+        item.amountReturned = amountReturned;
+      }
+      if (typeof differenceReason === "string") {
+        item.differenceReason = differenceReason;
       }
     }
 
+    // Mark trip as completed
     trip.status = "COMPLETED";
+
     await trip.save({ session });
+
+    /* 🔹 5) RECALCULATE distributor totals (all trips) */
+    const distributorId = trip.distributor;
+
+    // Get all trips for this distributor (you can filter by status if you want)
+    const distTrips = await Trip.find({ distributor: distributorId }).session(
+      session
+    );
+
+    let totalBooksSold = 0;
+    let totalAmountCollected = 0;
+    const totalTrips = distTrips.length;
+
+    for (const t of distTrips) {
+      for (const it of t.items) {
+        const qtyOut = it.quantityOut ?? 0;
+        const qtyRet = it.quantityReturn ?? 0;
+        const maxPossibleSold = Math.max(qtyOut - qtyRet, 0);
+
+        let sold =
+          typeof it.quantitySold === "number" && !Number.isNaN(it.quantitySold)
+            ? it.quantitySold
+            : maxPossibleSold;
+        sold = Math.max(0, Math.min(sold, maxPossibleSold));
+
+        totalBooksSold += sold;
+        totalAmountCollected += it.amountReturned ?? 0;
+      }
+    }
+
+    await Distributor.findByIdAndUpdate(
+      distributorId,
+      {
+        totalTrips,
+        totalBooksSold,
+        totalAmountCollected,
+      },
+      { session }
+    );
 
     await session.commitTransaction();
     session.endSession();
@@ -179,7 +260,7 @@ router.patch("/:id/returns", async (req, res) => {
     console.error("Error updating trip returns:", err);
     await session.abortTransaction();
     session.endSession();
-    res.status(500).json({
+    res.status(400).json({
       message: "Error updating trip returns",
       error: err.message,
     });
@@ -209,7 +290,7 @@ router.delete("/:id", async (req, res) => {
       const qtyRet = item.quantityReturn || 0;
       const sold = qtyOut - qtyRet; // net that left system
 
-      if (!item.book || !item.box) continue;
+      if (!item.book) continue;
       if (sold <= 0) continue; // nothing to revert
 
       // Book stock: add sold back

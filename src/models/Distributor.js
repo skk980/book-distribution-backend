@@ -8,7 +8,7 @@ const distributorSchema = new mongoose.Schema(
     isActive: { type: Boolean, default: true },
     totalTrips: { type: Number, default: 0 },
     totalBooksSold: { type: Number, default: 0 },
-    totalAmountCollected: { type: Number, default: 0 }
+    totalAmountCollected: { type: Number, default: 0 },
   },
   { timestamps: true }
 );
