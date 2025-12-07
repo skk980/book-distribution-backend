@@ -169,7 +169,7 @@ router.patch("/:id/returns", async (req, res) => {
   session.startTransaction();
 
   try {
-    const { items } = req.body;
+    const { items, cashAmount, onlineAmount } = req.body;
     if (!Array.isArray(items)) {
       return res.status(400).json({ message: "items array is required" });
     }
@@ -256,6 +256,19 @@ router.patch("/:id/returns", async (req, res) => {
       if (typeof differenceReason === "string") {
         item.differenceReason = differenceReason;
       }
+
+      // 🔹 Save cash / online amounts if provided
+      if (typeof cashAmount === "number" && !Number.isNaN(cashAmount)) {
+        trip.cashAmount = cashAmount;
+      }
+      if (typeof onlineAmount === "number" && !Number.isNaN(onlineAmount)) {
+        trip.onlineAmount = onlineAmount;
+      }
+
+      // Mark trip as completed, recalc distributor totals, etc. (your existing code)
+      trip.status = "COMPLETED";
+
+      await trip.save({ session });
     }
 
     // Mark trip as completed

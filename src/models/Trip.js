@@ -67,6 +67,8 @@ const TripSchema = new Schema(
       enum: ["OUT", "COMPLETED"],
       default: "OUT",
     },
+    cashAmount: { type: Number, default: 0 },
+    onlineAmount: { type: Number, default: 0 },
   },
   { timestamps: true }
 );
