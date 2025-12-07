@@ -2,32 +2,73 @@ import mongoose from "mongoose";
 
 const { Schema } = mongoose;
 
-const tripItemSchema = new Schema(
-  {
-    book: { type: Schema.Types.ObjectId, ref: "Book", required: true },
-    quantityOut: { type: Number, required: true },
-    quantityReturn: { type: Number, default: 0 },
-    quantitySold: { type: Number, default: 0 }, // 👈 NEW
-    amountReturned: { type: Number, default: 0 },
-    differenceReason: { type: String, default: "" },
-    comment: { type: String, default: "" }, // 🔹 NEW: per-row comment
+const TripItemSchema = new Schema({
+  book: {
+    type: Schema.Types.ObjectId,
+    ref: "Book",
+    required: true,
   },
-  { _id: true }
-);
+  quantityOut: {
+    type: Number,
+    default: 0,
+  },
+  quantityReturn: {
+    type: Number,
+    default: 0,
+  },
+  quantitySold: {
+    type: Number,
+    default: 0,
+  },
+  amountReturned: {
+    type: Number,
+    default: 0,
+  },
+  differenceReason: {
+    type: String,
+    default: "",
+  },
+});
 
-const tripSchema = new Schema(
+const TripSchema = new Schema(
   {
+    // ✅ old single-distributor field, now OPTIONAL
     distributor: {
       type: Schema.Types.ObjectId,
       ref: "Distributor",
+      required: false, // <-- IMPORTANT, remove `true`
+    },
+
+    // ✅ new multi-distributor field for group trips
+    distributors: [
+      {
+        type: Schema.Types.ObjectId,
+        ref: "Distributor",
+      },
+    ],
+
+    groupName: {
+      type: String,
+      default: "",
+    },
+
+    date: {
+      type: String,
+      required: true, // you are sending "2025-12-07" etc.
+    },
+
+    items: {
+      type: [TripItemSchema],
       required: true,
     },
-    date: { type: String, required: true }, // "YYYY-MM-DD"
-    remarks: { type: String },
-    items: [tripItemSchema],
+
+    status: {
+      type: String,
+      enum: ["OUT", "COMPLETED"],
+      default: "OUT",
+    },
   },
   { timestamps: true }
 );
 
-const Trip = mongoose.model("Trip", tripSchema);
-export { Trip };
+export const Trip = mongoose.models.Trip || mongoose.model("Trip", TripSchema);

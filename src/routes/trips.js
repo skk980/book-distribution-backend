@@ -6,7 +6,7 @@ import { Book } from "../models/Book.js";
 
 const router = express.Router();
 
-/* -----------------------------
+/* -----------------------------  
    CREATE TRIP (OUT)
 ------------------------------ */
 router.post("/", async (req, res) => {
@@ -14,83 +14,137 @@ router.post("/", async (req, res) => {
   session.startTransaction();
 
   try {
-    const { distributor, date, remarks, items } = req.body;
+    const { distributors, distributor, groupName, date, items, remarks } =
+      req.body;
 
-    if (!distributor || !date || !Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({ message: "Missing required fields" });
-    }
+    if (!date) return res.status(400).json({ message: "Date is required" });
 
-    // Build trip items including comment
-    const tripItems = items.map((it) => ({
-      book: it.book,
-      quantityOut: it.quantityOut,
-      quantityReturn: 0,
-      quantitySold: 0,
-      amountReturned: 0,
-      differenceReason: "",
-      comment: it.comment || "",
-    }));
+    if (!items || !Array.isArray(items) || items.length === 0)
+      return res.status(400).json({ message: "Items array is required" });
 
-    const trip = new Trip({ distributor, date, remarks, items: tripItems });
+    // Accept: distributor (single) OR distributors (multi)
+    const selected =
+      Array.isArray(distributors) && distributors.length > 0
+        ? distributors
+        : distributor
+        ? [distributor]
+        : [];
 
-    // STOCK REDUCTION
+    if (selected.length === 0)
+      return res.status(400).json({
+        message: "Please select at least one distributor",
+      });
+
+    // Validate book field
     for (const it of items) {
-      const qty = Number(it.quantityOut || 0);
-      if (!qty || !it.book) continue;
-
-      // 1) Reduce Book Stock
-      await Book.findByIdAndUpdate(
-        it.book,
-        { $inc: { currentStock: -qty } },
-        { session }
-      );
+      if (!it.book) {
+        return res
+          .status(400)
+          .json({ message: "Each item must include a 'book' field" });
+      }
     }
 
-    await trip.save({ session });
+    const createdTrips = [];
 
-    // Increase distributor trip count
-    await Distributor.findByIdAndUpdate(
-      distributor,
-      { $inc: { totalTrips: 1 } },
-      { session }
-    );
+    // Create independent trip for each distributor
+    for (const distId of selected) {
+      const tripDoc = {
+        distributor: distId, // REQUIRED FIELD
+        groupName: selected.length > 1 ? groupName || "" : "",
+        date,
+        remarks: remarks || "",
+        status: "OUT",
+        items: items.map((it) => ({
+          book: it.book,
+          quantityOut: Number(it.quantityOut ?? 0),
+          quantityReturn: 0,
+          quantitySold: 0,
+          amountReturned: 0,
+          differenceReason: "",
+        })),
+      };
+
+      const trip = new Trip(tripDoc);
+
+      // Stock logic (optional)
+      for (const it of trip.items) {
+        const qty = Number(it.quantityOut || 0);
+        if (!qty) continue;
+
+        await Book.findByIdAndUpdate(
+          it.book,
+          { $inc: { currentStock: -qty } },
+          { session }
+        );
+      }
+
+      await trip.save({ session });
+      createdTrips.push(trip._id);
+    }
 
     await session.commitTransaction();
     session.endSession();
 
-    const populated = await Trip.findById(trip._id)
+    // Populate all created trips
+    const populatedTrips = await Trip.find({ _id: { $in: createdTrips } })
       .populate("distributor")
       .populate("items.book");
 
-    res.status(201).json(populated);
+    res.status(201).json({
+      message: "Trips created successfully",
+      count: populatedTrips.length,
+      trips: populatedTrips,
+    });
   } catch (err) {
     console.error("Create Trip Error:", err);
     await session.abortTransaction();
     session.endSession();
-    res.status(500).json({ message: "Error creating trip" });
+    res.status(500).json({
+      message: "Failed to create trip",
+      error: err.message,
+    });
   }
 });
 
 /* -----------------------------
    GET TRIPS
 ------------------------------ */
+// GET /api/trips
 router.get("/", async (req, res) => {
   try {
-    const { date } = req.query;
-    const filter = date ? { date } : {};
+    const query = {};
 
-    const trips = await Trip.find(filter)
+    if (req.query.date) {
+      query.date = req.query.date;
+    }
+
+    const trips = await Trip.find(query)
       .populate("distributor")
       .populate("items.book")
-      .sort({ date: -1 });
+      .lean();
 
-    res.json(trips);
+    // Grouping descriptor:
+    // If a trip is part of a group:
+    // groupKey = groupName + date
+    const grouped = trips.map((t) => ({
+      ...t,
+      isGroupMember: t.groupName && t.groupName.trim().length > 0,
+      groupKey:
+        t.groupName && t.groupName.trim().length > 0
+          ? `${t.groupName.trim()}_${t.date}`
+          : null,
+    }));
+
+    res.json(grouped);
   } catch (err) {
-    res.status(500).json({ message: "Error fetching trips" });
+    res.status(500).json({
+      message: "Error fetching trips",
+      error: err.message,
+    });
   }
 });
 
-/* -----------------------------
+/* -----------------------------  
    UPDATE RETURNS
 ------------------------------ */
 // PATCH /api/trips/:id/returns
